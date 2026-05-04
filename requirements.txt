@@ -1,0 +1,6 @@
+pandas
+rdkit
+tensorflow
+streamlit
+stmol
+py3Dmol
