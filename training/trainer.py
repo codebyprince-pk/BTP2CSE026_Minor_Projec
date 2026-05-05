@@ -86,25 +86,45 @@ class DiffusionTrainer:
         metrics_path = self.cfg.metrics_dir / "train_metrics.json"
         metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
-    def _reverse_diffusion(self, num_samples: int) -> tf.Tensor:
+    @tf.function(reduce_retracing=True)
+    def _denoise_step(self, x_t, t_batch, alpha_t, alpha_bar_t, beta_t, add_noise):
+        """Single denoising step compiled as a TF graph for speed."""
+        pred_noise = self.model(x_t, t_batch, training=False)
+        coeff = beta_t / tf.sqrt(1.0 - alpha_bar_t)
+        mean = (x_t - coeff * pred_noise) / tf.sqrt(alpha_t)
+        if_noise = mean + tf.sqrt(beta_t) * tf.random.normal(tf.shape(x_t))
+        return tf.cond(add_noise, lambda: if_noise, lambda: mean)
+
+    def _reverse_diffusion(self, num_samples: int, sampling_steps: int = 20) -> tf.Tensor:
+        """Accelerated reverse diffusion with step-skipping.
+        
+        Instead of running all `diffusion_steps` (e.g. 100), we use
+        `sampling_steps` (default 20) evenly-spaced timesteps for ~5x speedup.
+        """
+        total_steps = self.cfg.diffusion_steps
+        # Pick evenly-spaced timestep indices (always include step 0)
+        if sampling_steps >= total_steps:
+            timesteps = list(range(total_steps))
+        else:
+            step_size = total_steps / sampling_steps
+            timesteps = sorted(set(
+                int(round(i * step_size)) for i in range(sampling_steps)
+            ))
+            if 0 not in timesteps:
+                timesteps = [0] + timesteps
+            # Clamp to valid range
+            timesteps = [min(t, total_steps - 1) for t in timesteps]
+
         x_t = tf.random.normal([num_samples, self.seq_len, self.vocab_size])
 
-        for t in reversed(range(self.cfg.diffusion_steps)):
+        for t in reversed(timesteps):
             t_batch = tf.fill([num_samples], t)
-            pred_noise = self.model(x_t, t_batch, training=False)
+            alpha_t = tf.cast(self.alphas[t], tf.float32)
+            alpha_bar_t = tf.cast(self.alpha_bars[t], tf.float32)
+            beta_t = tf.cast(self.betas[t], tf.float32)
+            add_noise = tf.constant(t > 0)
 
-            alpha_t = self.alphas[t]
-            alpha_bar_t = self.alpha_bars[t]
-            beta_t = self.betas[t]
-
-            coeff = beta_t / tf.sqrt(1.0 - alpha_bar_t)
-            mean = (x_t - coeff * pred_noise) / tf.sqrt(alpha_t)
-
-            if t > 0:
-                noise = tf.random.normal(tf.shape(x_t))
-                x_t = mean + tf.sqrt(beta_t) * noise
-            else:
-                x_t = mean
+            x_t = self._denoise_step(x_t, t_batch, alpha_t, alpha_bar_t, beta_t, add_noise)
 
         return x_t
 
